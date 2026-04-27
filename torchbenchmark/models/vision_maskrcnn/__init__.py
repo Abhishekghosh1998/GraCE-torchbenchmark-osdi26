@@ -15,6 +15,8 @@ import torchvision
 from .coco_utils import ConvertCocoPolysToMask
 from torchvision.datasets.coco import CocoDetection
 
+from .tp_maskrcnn import maybe_init_dist_and_apply_tp_maskrcnn
+
 # silence some spam
 from pycocotools import coco
 
@@ -63,6 +65,13 @@ class Model(BenchmarkModel):
     ALLOW_CUSTOMIZE_BSIZE = False
 
     def __init__(self, test, device, batch_size=None, extra_args=[], model_kwargs={}):
+        # --- NEW: transparent TP surgery (env-controlled) ---
+        tp_size = int(os.environ.get("TP_SIZE", "1"))
+        use_cuda = (device == "cuda")
+        tp_verbose = bool(int(os.environ.get("TP_VERBOSE", "0")))
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        
         # reduce the eval batch size when running on CPU
         # see: https://github.com/pytorch/benchmark/issues/895
         if device == "cpu":
@@ -75,6 +84,11 @@ class Model(BenchmarkModel):
             weights=torchvision.models.detection.MaskRCNN_ResNet50_FPN_Weights.COCO_V1,
             **model_kwargs,
         ).to(self.device)
+        
+        self.model = maybe_init_dist_and_apply_tp_maskrcnn(
+            self.model, tp_size=tp_size, use_cuda=use_cuda, verbose=tp_verbose
+        )
+
         # setup optimizer
         # optimizer parameters copied from
         # https://github.com/pytorch/vision/blob/30f4d108319b0cd28ae5662947e300aad98c32e9/references/detection/train.py#L77

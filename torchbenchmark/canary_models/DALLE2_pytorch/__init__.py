@@ -7,6 +7,9 @@ torch.backends.cudnn.benchmark = False
 from ...util.model import BenchmarkModel
 from torchbenchmark.tasks import COMPUTER_VISION
 
+import os
+from .tp_dalle2 import maybe_init_dist_and_apply_tp_dalle2
+
 
 class Model(BenchmarkModel):
     task = COMPUTER_VISION.GENERATION
@@ -15,6 +18,13 @@ class Model(BenchmarkModel):
     CANNOT_SET_CUSTOM_OPTIMIZER = True
 
     def __init__(self, test, device, batch_size=None, extra_args=[]):
+        
+        # --- NEW: transparent TP surgery (env-controlled) ---
+        tp_size = int(os.environ.get("TP_SIZE", "1"))
+        use_cuda = (device == "cuda")
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        
         super().__init__(test=test, device=device, batch_size=batch_size, extra_args=extra_args)
 
         if self.device == "cpu":
@@ -67,7 +77,10 @@ class Model(BenchmarkModel):
             text_cond_drop_prob = 0.5
         ).to(self.device)
 
+        
         self.model = DALLE2(prior=diffusion_prior, decoder=decoder).to(self.device)
+        self.model = maybe_init_dist_and_apply_tp_dalle2(self.model, tp_size=tp_size, use_cuda=use_cuda, verbose=True)
+        # ----------------------------------------------------
 
         if test == "train":
             self.model.prior.train()

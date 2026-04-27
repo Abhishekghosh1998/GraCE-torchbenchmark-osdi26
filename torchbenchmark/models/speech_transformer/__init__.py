@@ -17,6 +17,13 @@ from ...util.model import BenchmarkModel
 from torchbenchmark.tasks import SPEECH
 from typing import Tuple
 
+
+# TP sharding for Speech Transformer
+try:
+    from .speech_transformer.tp_speech_transformer import maybe_init_dist_and_apply_tp_speech
+except Exception:
+    maybe_init_dist_and_apply_tp_speech = None
+
 NUM_TRAIN_BATCH = 1
 NUM_EVAL_BATCH = 1
 
@@ -30,14 +37,45 @@ class Model(BenchmarkModel):
     ALLOW_CUSTOMIZE_BSIZE = False
 
     def __init__(self, test, device, batch_size=None, extra_args=[]):
+        
+        # --- NEW: transparent TP surgery (env-controlled) ---
+        # Helper: infer TP size (prefer explicit TP_SIZE, else WORLD_SIZE, else 1)
+        def _tp_size():
+            return int(os.environ.get("TP_SIZE", os.environ.get("WORLD_SIZE", "1")))
+        def _is_cuda(dev):
+            if isinstance(dev, torch.device):
+                return dev.type == "cuda"
+            return str(dev).startswith("cuda")
+        
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        
         super().__init__(test=test, device=device, batch_size=batch_size, extra_args=extra_args)
         self.traincfg = SpeechTransformerTrainConfig(prefetch=True, train_bs=self.batch_size, num_train_batch=NUM_TRAIN_BATCH, device=self.device)
+        
+
         if test == "train":
             self.traincfg.model.to(self.device)
+            # Apply TP surgery (safe to call with tp_size==1; it’s a no-op)
+            if maybe_init_dist_and_apply_tp_speech is not None:
+                self.traincfg.model = maybe_init_dist_and_apply_tp_speech(
+                    self.traincfg.model,
+                    tp_size=_tp_size(),
+                    use_cuda=_is_cuda(self.device),
+                    verbose=bool(int(os.environ.get("TP_VERBOSE", "0")))
+                )
             self.traincfg.model.train()
         elif test == "eval":
             self.evalcfg = SpeechTransformerEvalConfig(self.traincfg, num_eval_batch=NUM_EVAL_BATCH, device=self.device)
             self.evalcfg.model.to(self.device)
+            # Apply TP surgery for eval path as well
+            if maybe_init_dist_and_apply_tp_speech is not None:
+                self.evalcfg.model = maybe_init_dist_and_apply_tp_speech(
+                    self.evalcfg.model,
+                    tp_size=_tp_size(),
+                    use_cuda=_is_cuda(self.device),
+                    verbose=bool(int(os.environ.get("TP_VERBOSE", "0")))
+                )
             self.evalcfg.model.eval()
 
     def get_module(self):
